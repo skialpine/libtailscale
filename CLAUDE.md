@@ -42,6 +42,18 @@ different in this fork and why.
   it accreted general fork-trunk responsibilities beyond that one feature —
   renamed 2026-07-20 to stop that name being misleading.
 - Tagged releases (`decenza-v*`) are cut from `decenza-main`.
+- **Track upstream; don't drift from it.** This is fork policy, set by the
+  owner on 2026-12-11. The fork picked up many security issues during a period
+  when it didn't track upstream. So merge `upstream/main` into `decenza-main`
+  (merge, not rebase: `decenza-main` is published and the `decenza-v*` tags
+  point into it). Take upstream's side of every conflict, including its
+  `tailscale.com` and `go` pins. Keep fork code only where upstream's side
+  alone would break a fork feature, and say so in the merge commit. For
+  example, the 2026-12-11 merge kept the union of `tailscale_test.go`'s
+  imports, because upstream's side dropped ones
+  `TestLocalAPIGoesThroughOmitAuthHelper` needs. Being ahead of upstream's
+  pins is a deliberate, recorded exception (see "Version as seen by
+  Tailscale" below), never a default.
 
 ## Consumed by Decenza as
 
@@ -186,6 +198,10 @@ a full `tailscale_up()` cycle against the in-process test control server:
 | helper only, no priming | 6 |
 | helper + priming | **0** |
 
+Re-measured 2026-12-11 on tailscale.com v1.106.3 and again on v1.106.4: **0**.
+The check is still meaningful because `safesocket_darwin.go:312` still runs
+`exec.Command("lsof", ...)`, which resolves through `PATH` and so hits the shim.
+
 `TestLocalAPIGoesThroughOmitAuthHelper` in `tailscale_test.go` is the
 regression guard for the source side: it parses **every non-test `.go` file in
 the package** (not just `tailscale.go` — package `main` has others, and build
@@ -194,34 +210,62 @@ outside the helper, including via a method value or a package-level `var`.
 Note its limit: it cannot see tsnet's own calls, which is exactly why the
 priming exists. A green run is not proof the forks are gone; the shim is.
 
-**Audit result, so this doesn't get re-derived from scratch:** every file
-actually compiled into the macOS artifact was scanned (`go list -deps` with
-`TS_OMIT_TAGS`, 530 packages / 2511 files) for `exec.Command`,
-`exec.CommandContext`, `exec.LookPath`, `syscall.StartProcess` and
-`syscall.ForkExec`. 16 hits (1 fixed + 2 near-misses + 13 guarded — do not
-count `os/exec_posix.go`'s own `syscall.StartProcess`, which is the shared
-primitive every `exec.Command` already routes through, not a distinct site).
-After this fix **none are reachable on macOS**. Two are worth knowing about:
+**Audit result, so this doesn't get re-derived from scratch.** Last run
+2026-12-11 against `tailscale.com v1.106.4`; the result was identical at
+v1.106.3. Every file actually compiled into the macOS artifact was scanned for
+`exec.Command`, `exec.CommandContext`, `exec.LookPath`, `syscall.StartProcess`
+and `syscall.ForkExec`. That is `GOOS=darwin go list -deps` with
+`TS_OMIT_TAGS`: 557 packages, 2682 files. Line numbers below are for v1.106.4.
+
+There are 19 hits: 1 fixed, 3 near-misses and 15 guarded. Not counted:
+`os/exec`'s own sources, including `os/exec_posix.go`'s
+`syscall.StartProcess`. That is the shared primitive every `exec.Command`
+already routes through, not a distinct site. **None of the 19 is reachable on
+macOS.** The fixed one is `safesocket/safesocket_darwin.go:312` (`lsof`; see
+above). The three near-misses are worth knowing about:
 
 - `safesocket/unixsocket.go:77` runs `launchctl list com.tailscale.tailscaled`
   and *is* darwin-active — the GOOS guard passes. It is unreachable only
   because its sole caller is `safesocket.Listen`, which tsnet never calls (it
   uses `memnet.Listen`). If anything ever routes through `safesocket.Listen`,
   this forks.
-- `util/osuser/user.go:142` runs `getent passwd` with no GOOS guard excluding
-  darwin, and `ipn/ipnlocal` imports it. It doesn't fork only because macOS has
-  no `getent`: `exec.Command` does `LookPath` at construction, fails, and
-  `Start` returns without forking. Fragile-by-luck, not guarded.
+- `net/dns/manager_darwin.go:192` runs `/usr/sbin/scutil`. It sits in a
+  darwin-only file, by absolute path, so no guard and no missing binary stands
+  in its way. It is unreachable for two independent reasons:
+  - Its only constructor, darwin's `NewOSConfigurator`, has one caller,
+    `dns.CleanUp`. Nothing compiled calls `CleanUp`, and `CleanUp` returns
+    immediately under `ts_omit_dns`.
+  - tsnet leaves `wgengine.Config.DNS` nil, so the engine uses
+    `dns.NewNoopManager()`.
 
-The remaining 13: nine guarded to linux (`hostinfo.go:488`,
-`ip_forward.go:322`, `local.go:1079`, `direct.go:98/105/114`,
-`group_ids.go:48`, `logpolicy.go:384` — that last one linux/freebsd/openbsd),
-one to illumos/solaris (`ip_forward.go:345`, `ipadm`), one to Synology
-(`synology.go:28`), and three in `assets.go:85/90/126` (`yarn`/`node`/`git`)
-which are gated by a `devMode` flag rather than by GOOS at all. **None is
-Windows-guarded** — an earlier version of this paragraph said "windows" and
-omitted illumos/solaris, which is the kind of unchecked detail this file exists
-to stop. Re-run the audit after a `tailscale.com` bump.
+  The site is identical in v1.104.2. An earlier run of this audit missed it,
+  so don't trust a hit list you didn't regenerate.
+- `util/osuser/user.go:58` (the `execGetent` var) runs `getent passwd` with no
+  GOOS guard excluding darwin. Its only caller here is `LookupByUsername` from
+  `ipn/ipnlocal`. That tries `os/user` first, and on macOS there is no
+  `getent`: `exec.Command` does `LookPath` at construction, fails, and `Start`
+  returns without forking. Fragile-by-luck, not guarded.
+
+The 15 guarded sites:
+
+- **Linux (7):** `hostinfo.go:504` (`getenforce`), `local.go:1305`
+  (`systemctl`), `direct.go:100/107/116` (`systemctl`; both
+  `restartResolved` callers sit behind the linux-only `isResolvedRunning`)
+  and `direct.go:334/351` (`restorecon`).
+- **Linux/freebsd (1):** `util/osuser/user.go:62` (`execId`, running `id`),
+  via `GetGroupIds`'s GOOS check. Unlike `getent`, macOS *does* ship
+  `/usr/bin/id`, so this one would fork if that guard ever loosened.
+- **Freebsd (1):** `ip_forward.go:287` (`sysctl`).
+- **Illumos/solaris (1):** `ip_forward.go:309` (`ipadm`).
+- **Linux/freebsd/openbsd (1):** `logpolicy.go:392` (`mv`).
+- **Synology (1):** `synology.go:28`, behind `distro.Get() == Synology`.
+- **devMode flag (3):** `assets.go:80/85/121` (`pnpm`/`node`/`git`), gated
+  by `devMode` (`TS_DEBUG_WEB_CLIENT_DEV`) rather than by GOOS at all.
+
+**None is Windows-guarded.** An earlier version of this paragraph said
+"windows" and omitted illumos/solaris, which is the kind of unchecked detail
+this file exists to stop. Re-run the audit after every `tailscale.com` bump,
+patch releases included.
 
 ## Do not reintroduce: `-s -w` symbol stripping
 
@@ -252,9 +296,10 @@ equivalent gotcha there.
 **`MACOS_TARGET` is now load-bearing in `release.yml`, in the opposite
 direction.** Upstream `59d4bb8` changed the Makefile's `MACOS_TARGET := 15.0`
 to `?=`, so an environment variable now overrides it. `release.yml` sets
-`MACOS_TARGET: "15.0"` as a workflow-level `env:`, which previously the
-Makefile ignored and which is now what actually wins for every `make` call in
-every release job. The two values agree today, so nothing changed — but the
+`MACOS_TARGET` as a workflow-level `env:`, which previously the Makefile
+ignored and which is now what actually wins for every `make` call in every
+release job. Both are `14.4`: `929feb2` lowered them together from 15.0. The
+two values agree today, so nothing changed — but the
 comment above that line ("Keep in sync with the Makefile MACOS_TARGET") is no
 longer merely advisory: **editing the Makefile default alone now silently has
 no effect in CI**, because the workflow env var overrides it. Change both, or
@@ -285,9 +330,20 @@ shipped Go 1.27.1 and is still vulnerable. Check a release with
 `strings <archive> | grep -E '^go1\.'`.
 
 Adopted on `decenza-main` 2026-10-24 (`go 1.27.3`, `tailscale.com v1.104.2`)
-**ahead of upstream**, which was still on 1.104.1. So `go.mod`/`go.sum` differ
-from upstream's in exactly those two lines until upstream bumps; on the next
-upstream merge, take theirs if it is at or above ours.
+ahead of upstream, which was still on 1.104.1. Upstream caught up and passed
+it (`da5e102`, `tailscale.com v1.106.3`, `go 1.27.4`). The 2026-12-11 merge
+took upstream's `go.mod`/`go.sum` verbatim, which ended that divergence.
+
+**Current divergence (2026-12-11): `tailscale.com v1.106.4`, one patch ahead
+of upstream's v1.106.3**, by the owner's explicit choice. This is not a
+security floor. In the code we compile, 1.106.3 → 1.106.4 only adds a
+`Protocol` field to peer status. The field reports whether a WireGuard session
+used the hybrid post-quantum handshake. `go get` also moved
+`github.com/tailscale/wireguard-go` to `v0.0.0-20261204003109-5d2f71d36889`:
+the other half of that reporting, plus a Linux TUN GSO checksum fix tsnet's
+netstack doesn't use. The `go` directive is unchanged at 1.27.4. So
+`go.mod`/`go.sum` differ from upstream's in exactly those two modules. On the
+next upstream merge, take upstream's if it is at or above ours.
 
 **There is no libtailscale version string reported to control, so "report
 at least 0.2.0" cannot be done literally.** Upstream has no git tags; the
@@ -315,7 +371,7 @@ current bulletin floor (1.104.2 as of TS-2026-013).
 
 ## Local builds: the Makefile handles it (diagnosed 2026-09-11)
 
-**`make libtailscale.a` and `make test` both work bare** — the Makefile sets
+**`make libtailscale.a` and `make test-go` both work bare** — the Makefile sets
 `GOTOOLCHAIN` and `SDKROOT` itself, inside an `ifndef CI` block so GitHub
 Actions (which always sets `CI=true`) keeps using exactly what the workflow
 pins. `make print-env` shows what it applied; it prints empty under `CI=true`.
@@ -340,9 +396,9 @@ directive rather than hardcoded, so it cannot drift from the real pin. Note
 what was deliberately *not* done: adding a `toolchain` line to `go.mod`.
 Keeping `go.mod`/`go.sum` as close to upstream's as possible is what makes it
 cheap to confirm after a merge that the `tailscale.com` pin didn't move and the
-`ts_omit_*` / `exec.Command` audits still hold; the only sanctioned divergence
-is a security floor upstream hasn't reached yet (see TS-2026-013 above). Don't
-diverge for a local convenience.
+`ts_omit_*` / `exec.Command` audits still hold. The only sanctioned divergence
+is a deliberate, recorded run-ahead of upstream's pins (see "Version as seen by
+Tailscale" above). Don't diverge for a local convenience.
 
 `make libtailscale.a` does not depend on `go.mod`, so after a version bump it
 happily reports "up to date" for the old archive. `rm libtailscale.a` first.
@@ -368,19 +424,31 @@ This affects `go test` and anything else that links a Mach-O executable.
 `-buildmode=c-archive` does **not** link, so `make libtailscale.a` needs only
 `GOTOOLCHAIN` — which is why a release can be cut without ever noticing this.
 
-**Verified on arm64 with no env vars exported at all:** `make libtailscale.a`
-produces a 50368736-byte archive; `make test` reports `ok
-github.com/tailscale/libtailscale` with no `ld` warnings.
+**Verified 2026-12-11 on arm64 with no env vars exported at all**
+(`tailscale.com v1.106.4`, go1.27.4):
+- `make libtailscale.a` produces a 54114176-byte archive.
+- `make test-go` reports `ok github.com/tailscale/libtailscale` with no `ld`
+  warnings.
 
-`make test` is deliberately **untagged**, matching `test.yml`'s `go test -v
-./...`. Building `./...` with `TS_OMIT_TAGS` does not compile — `tsnetctest`
+The archive was 50368736 bytes at v1.104.x. The ~3.7 MB of growth came in with
+1.106, and nobody has yet checked whether a new `ts_omit_*` tag would recover
+it. All 12 tags in `TS_OMIT_TAGS` still exist in v1.106.4.
+
+`make test` is `test-go` plus `test-ruby` and `test-swift`. `test-ruby` runs
+`bundle exec rake test` whenever `bundle` is on `PATH`. It fails with
+`Bundler::GemNotFound` (`rake-compiler`, `minitest`) until you run
+`cd ruby && bundle install`. That failure is a local Ruby setup issue, not a
+Go or merge problem. For the library itself, `make test-go` is the target.
+
+`make test-go` is deliberately **untagged**, matching `test.yml`'s
+`go test -v ./...`. Building `./...` with `TS_OMIT_TAGS` does not compile — `tsnetctest`
 and `tstestcontrol` reach `tailscale.com/ssh/tailssh`, which under
 `ts_omit_ssh` fails with `*ipnlocal.LocalBackend does not implement
 ipnLocalBackend (missing method GetSSH_HostKeys)`. The tagged configuration is
 what the release jobs build, and that is where it gets exercised.
 
 If you invoke `go test` / `go build` by hand rather than through `make`, you
-also want `MACOSX_DEPLOYMENT_TARGET=15.0` and the matching
+also want `MACOSX_DEPLOYMENT_TARGET=14.4` (the Makefile's `MACOS_TARGET`) and the matching
 `-mmacos-version-min` CGO flags, or the link emits `ld: warning: object file
 ... was built for newer 'macOS' version (27.0) than being linked`. The `make`
 targets set those themselves.
