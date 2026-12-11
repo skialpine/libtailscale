@@ -18,18 +18,31 @@ permissions:
 env:
   # Keep in sync with the Makefile MACOS_TARGET.
   MACOS_TARGET: "14.4"
+  # Keep in sync with Decenza's release.yml XCODE_VERSION, which links these
+  # archives: same Xcode on the same xcode-27 image. Don't trust the image's
+  # default Xcode (Decenza's .github/actions/setup-xcode explains why).
+  XCODE_VERSION: "27.2"
 
 jobs:
   macos:
-    runs-on: macos-14   # Apple Silicon runner
+    runs-on: xcode-27   # Decenza's Apple runner; GitHub retired macos-14 on 2026-11-02
     steps:
       - uses: actions/checkout@v7
+      - name: Pin Xcode ${{ env.XCODE_VERSION }}
+        run: |
+          set -euxo pipefail
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
       - uses: actions/setup-go@v7
         with:
           go-version-file: "go.mod"
       - name: Build macOS c-archive (arm64 + amd64 → universal)
         run: |
           set -euxo pipefail
+          # The image pre-exports *_DEPLOYMENT_TARGET variables, and newer clang
+          # rejects conflicting ones (found by Decenza's setup-xcode on this
+          # image). Targets here come only from explicit flags.
+          unset MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET IPHONESIMULATOR_DEPLOYMENT_TARGET MACCATALYST_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET DRIVERKIT_DEPLOYMENT_TARGET
           # This job builds via raw `go build` (not `make libtailscale.a`) so it can
           # lipo two GOARCHes together; TAGS is read from the Makefile so this can't
           # silently drift out of sync with the ts_omit_* set used everywhere else.
@@ -62,15 +75,25 @@ jobs:
           path: out/libtailscale-macos.zip
 
   ios:
-    runs-on: macos-14
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
+      - name: Pin Xcode ${{ env.XCODE_VERSION }}
+        run: |
+          set -euxo pipefail
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
       - uses: actions/setup-go@v7
         with:
           go-version-file: "go.mod"
       - name: Build iOS device + simulator archives
         run: |
           set -euxo pipefail
+          # The image pre-exports *_DEPLOYMENT_TARGET variables, and newer clang
+          # rejects conflicting ones (found by Decenza's setup-xcode on this
+          # image). Targets here come only from explicit flags.
+          unset MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET IPHONESIMULATOR_DEPLOYMENT_TARGET MACCATALYST_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET WATCHOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET DRIVERKIT_DEPLOYMENT_TARGET
+          # iOS floor is the Makefile's IOS_TARGET (18.0, Decenza's iOS target).
           make c-archive-ios          # libtailscale_ios.a (device arm64)
           make c-archive-ios-sim      # libtailscale_ios_sim.a (fat sim)
       - name: Assemble C-library xcframework

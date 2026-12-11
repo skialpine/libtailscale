@@ -19,6 +19,22 @@ export CGO_ENABLED=1
 # easy to get wrong and gives no signal when you do.
 MACOS_TARGET ?= 14.4
 
+# Decenza's iOS floor: its CMakeLists.txt sets CMAKE_OSX_DEPLOYMENT_TARGET 18.0
+# for iOS. Exported because the swift/script/clangwrap-ios*.sh wrappers that the
+# iOS targets use as CC read it (they fall back to upstream's 12.0 if unset).
+# Deliberately not named IPHONEOS_DEPLOYMENT_TARGET: clang reads that from the
+# environment, and Decenza found an exported one breaks the iOS link.
+IOS_TARGET ?= 18.0
+export IOS_TARGET
+# The same flag again, through CGO_CFLAGS/CGO_LDFLAGS: Go's build cache keys cgo
+# objects on CC and the CGO_* flags but cannot see an env var read inside the CC
+# wrapper, so without this a changed IOS_TARGET reuses objects compiled for the
+# old one (measured: a 12.0 build after an 18.0 build gave 11 objects at 18.0 and
+# 4 at 12.0). setup-go restores that cache in CI. The wrapper passes the identical
+# flag, and clang accepts the duplicate silently.
+IOS_CGO_FLAGS := CGO_CFLAGS="$(CGO_CFLAGS) -mios-version-min=$(IOS_TARGET)" CGO_LDFLAGS="$(CGO_LDFLAGS) -mios-version-min=$(IOS_TARGET)"
+IOS_SIM_CGO_FLAGS := CGO_CFLAGS="$(CGO_CFLAGS) -mios-simulator-version-min=$(IOS_TARGET)" CGO_LDFLAGS="$(CGO_LDFLAGS) -mios-simulator-version-min=$(IOS_TARGET)"
+
 # Set macOS-specific flags for darwin builds
 ifeq ($(GOOS),darwin)
 	DARWIN_CGO_CFLAGS := -mmacos-version-min=$(MACOS_TARGET) -Werror=unguarded-availability -Werror=unguarded-availability-new
@@ -104,13 +120,13 @@ libtailscale.a:
 libtailscale_ios.a:
 	# TODO(raggi): setup a PREFIX in the libtailscale.a build, then delete these targets, the caller should be setting PREFIX and CC
 	# that way the caller can also use the prefix, and not have to specialize target/link object names per build configuration.
-	GOOS=ios GOARCH=arm64 CC=$(PWD)/swift/script/clangwrap-ios.sh go build -v -ldflags -w -tags ios,$(TS_OMIT_TAGS) -o $@ -buildmode=c-archive
+	GOOS=ios GOARCH=arm64 CC=$(PWD)/swift/script/clangwrap-ios.sh $(IOS_CGO_FLAGS) go build -v -ldflags -w -tags ios,$(TS_OMIT_TAGS) -o $@ -buildmode=c-archive
 
 libtailscale_ios_sim_arm64.a:
-	GOOS=ios GOARCH=arm64 CC=$(PWD)/swift/script/clangwrap-ios-sim-arm.sh go build -v -ldflags -w -tags ios,$(TS_OMIT_TAGS) -o $@ -buildmode=c-archive
+	GOOS=ios GOARCH=arm64 CC=$(PWD)/swift/script/clangwrap-ios-sim-arm.sh $(IOS_SIM_CGO_FLAGS) go build -v -ldflags -w -tags ios,$(TS_OMIT_TAGS) -o $@ -buildmode=c-archive
 
 libtailscale_ios_sim_x86_64.a:
-	GOOS=ios GOARCH=amd64 CC=$(PWD)/swift/script/clangwrap-ios-sim-x86.sh go build -v -ldflags -w -tags ios,$(TS_OMIT_TAGS) -o $@ -buildmode=c-archive
+	GOOS=ios GOARCH=amd64 CC=$(PWD)/swift/script/clangwrap-ios-sim-x86.sh $(IOS_SIM_CGO_FLAGS) go build -v -ldflags -w -tags ios,$(TS_OMIT_TAGS) -o $@ -buildmode=c-archive
 
 .PHONY: c-archive-ios
 c-archive-ios: libtailscale_ios.a  ## Builds libtailscale_ios.a for iOS (iOS SDK required)

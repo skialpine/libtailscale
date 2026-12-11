@@ -305,6 +305,61 @@ longer merely advisory: **editing the Makefile default alone now silently has
 no effect in CI**, because the workflow env var overrides it. Change both, or
 delete the workflow env var and let the Makefile be the single source.
 
+### Apple runner and toolchain: match Decenza
+
+**The Apple jobs run on `runs-on: xcode-27`, the runner Decenza's own Apple
+jobs use.** Decenza's runs on it report runner group "GitHub Actions", which
+means GitHub-hosted, not a Decenza-org runner. GitHub retired `macos-14` on
+2026-11-02. `decenza-v1.106.4-1` was the first tag pushed after that: its
+macOS and iOS jobs were rejected in under a second ("The configuration
+'macos-14-arm64-us-default' is not supported"), the release job was skipped,
+and **that tag has no GitHub Release.** Android built fine, which is why this
+didn't look like a total failure.
+
+On top of the runner, `release.yml` mirrors Decenza's
+`.github/actions/setup-xcode`:
+
+- **It pins `XCODE_VERSION: "27.2"`** with `xcode-select`, because Decenza
+  learned not to trust an image's default Xcode. Keep it in sync with
+  Decenza's `XCODE_VERSION`: that is the Xcode that links these archives.
+- **It `unset`s the image's pre-exported `*_DEPLOYMENT_TARGET` variables**
+  before building. Decenza found that newer clang rejects conflicting ones.
+  Every target here comes from explicit flags instead.
+
+**Targets match Decenza's `CMakeLists.txt`.**
+
+- **macOS:** `MACOS_TARGET` 14.4, universal arm64 + x86_64 via `lipo`. Xcode
+  27 still cross-compiles x86_64 for a 14.4 target. The x86_64 default-drop
+  applies only from a macOS 27.0 deployment target up.
+- **iOS:** `IOS_TARGET` 18.0, set in the Makefile only, so it has a single
+  source.
+
+Upstream's `swift/script/clangwrap-ios*.sh` hardcoded `-m…-version-min=12.0`.
+They now read `${IOS_TARGET:-12.0}`, so upstream's 12.0 still applies if
+`IOS_TARGET` is unset. That edit to an upstream file is a conflict surface: if
+a merge takes upstream's side of it, iOS silently drops back to 12.0. Check
+`vtool -show-build` on the iOS archive after a merge that touches those
+scripts.
+
+**`IOS_TARGET` also has to go through `CGO_CFLAGS`/`CGO_LDFLAGS`**
+(`IOS_CGO_FLAGS`/`IOS_SIM_CGO_FLAGS` in the Makefile), and not just the
+wrapper's environment. Go's build cache keys cgo objects on `CC` and the
+`CGO_*` flags. It can't see an env var read *inside* the `CC` wrapper, so a
+changed target reused stale objects. Measured: a 12.0 build right after an
+18.0 build gave 11 objects at 18.0 and 4 at 12.0. `actions/setup-go` restores
+that cache in CI. The wrapper and the CGO flags pass the identical flag, and
+clang accepts the duplicate silently.
+
+Verified 2026-12-11 on Xcode 27.2 (27B52) locally, the same build as CI's
+pin:
+
+- `make c-archive-ios c-archive-ios-sim` builds the device arm64 slice and
+  the simulator arm64 + x86_64 slices, with no warnings. Every object has
+  `minos 18.0`.
+- The macOS job's two `go build`s + `lipo` give an x86_64 + arm64 archive
+  with every object at `minos 14.4`, except Go's own `go.o` at 13.0. That
+  minimum comes from the Go toolchain, not our flags, and is harmless.
+
 Other workflows (`test.yml`, `swift.yml`, `ruby.yml`, `sourcepkg.yml`) are
 upstream's own CI for the Go test suite and the Swift/Ruby/Python language
 bindings — none of them build the macOS/iOS/Android release artifacts Decenza
@@ -365,7 +420,11 @@ current bulletin floor (1.104.2 as of TS-2026-013).
    sequence) and `git push origin <tag>`.
 3. `release.yml` triggers on `decenza-v*` tag push, builds macOS/iOS/Android,
    and publishes a GitHub Release with `SHA256SUMS.txt` + `manifest.json`.
-4. In Decenza-Desktop, bump `TSNET_TAG` in `cmake/tsnet.cmake` to the new tag
+4. Confirm the run actually published a Release before touching Decenza. The
+   release job needs all three platform jobs, so a failed or cancelled one
+   means no Release at all, even if the others passed. `decenza-v1.106.4-1` is
+   an example; see "Apple runner and toolchain" above.
+5. In Decenza-Desktop, bump `TSNET_TAG` in `cmake/tsnet.cmake` to the new tag
    and update the three per-platform SHA-256 hashes from the release's
    `manifest.json`.
 
@@ -404,7 +463,11 @@ Tailscale" above). Don't diverge for a local convenience.
 happily reports "up to date" for the old archive. `rm libtailscale.a` first.
 
 **2. Xcode/CLT SDK split — affects linking executables only, i.e. `go test`.**
-`xcode-select -p` points at `/Applications/Xcode.app`, which ships `ld-1267`
+*The split described below no longer exists on the dev Mac.* As of 2026-12-11
+`/Applications/Xcode.app` is Xcode 27.2 (`ld-27106.1`, `MacOSX27.2` SDK), the
+same Xcode CI pins. The derived `SDKROOT` is now just harmless, but keep it:
+the next Xcode/CLT skew will reintroduce the problem. Original diagnosis:
+`xcode-select -p` pointed at `/Applications/Xcode.app`, which shipped `ld-1267`
 (Jun 2026) and SDKs only up to `MacOSX26.5`. But `xcrun --show-sdk-path`
 resolves to the *Command Line Tools* SDK, `MacOSX27.0`, whose `.tbd` stubs
 declare `arm64e.x1` slices that the older `ld` cannot parse:
